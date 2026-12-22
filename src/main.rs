@@ -564,7 +564,7 @@ fn build_client(params: &JsonValue) -> Client {
         .with_user(username)
         .with_password(password)
         .with_database(database)
-        .with_compression(Compression::None)
+        .with_compression(Compression::Lz4)
 }
 
 fn get_or_create_client<'a>(
