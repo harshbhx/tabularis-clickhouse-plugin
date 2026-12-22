@@ -647,6 +647,12 @@ fn send_error(stdout: &mut io::Stdout, id: JsonValue, code: i32, message: &str) 
 // Query helpers
 // ---------------------------------------------------------------------------
 
+/// `Client::query` reads `?` as a bind placeholder and `??` as a literal `?`.
+/// The plugin never binds arguments, so every `?` in its SQL is literal.
+fn escape_placeholders(sql: &str) -> String {
+    sql.replace('?', "??")
+}
+
 /// Execute a query using JSONEachRow format and parse the rows.
 /// Returns (column_names, rows_as_json_arrays).
 async fn query_json_rows(
@@ -654,7 +660,7 @@ async fn query_json_rows(
     sql: &str,
 ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>), String> {
     let mut cursor = client
-        .query(sql)
+        .query(&escape_placeholders(sql))
         .fetch_bytes("JSONEachRow")
         .map_err(|e| e.to_string())?;
 
@@ -696,7 +702,11 @@ async fn query_json_rows(
 
 /// Execute a non-SELECT statement.
 async fn execute_statement(client: &Client, sql: &str) -> Result<(), String> {
-    client.query(sql).execute().await.map_err(|e| e.to_string())
+    client
+        .query(&escape_placeholders(sql))
+        .execute()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,7 +1025,7 @@ async fn execute_query(
         // User supplied their own FORMAT — strip it from the query and pass it
         // to fetch_bytes to avoid the double-FORMAT conflict.
         let mut cursor = client
-            .query(query_body)
+            .query(&escape_placeholders(query_body))
             .fetch_bytes(fmt)
             .map_err(|e| e.to_string())?;
         let mut all_bytes = Vec::new();
@@ -1039,7 +1049,7 @@ async fn execute_query(
     let (paged_sql, fetch_limit) = paged_query(q, limit, page);
 
     let mut cursor = client
-        .query(&paged_sql)
+        .query(&escape_placeholders(&paged_sql))
         .fetch_bytes("JSONEachRow")
         .map_err(|e| e.to_string())?;
 
@@ -1445,6 +1455,15 @@ mod tests {
                 None,
                 "{sql:?} has no FORMAT clause"
             );
+        }
+    }
+
+    #[test]
+    fn question_marks_reach_clickhouse_unchanged() {
+        assert_eq!(escape_placeholders("SELECT 'a?b'"), "SELECT 'a??b'");
+        for sql in ["SELECT 1", "'a?'", "'a??'", "'a???'", "?fields", "'日本?'"] {
+            let query = Client::default().query(&escape_placeholders(sql));
+            assert_eq!(query.sql_display().to_string(), sql);
         }
     }
 
