@@ -1062,7 +1062,7 @@ async fn execute_query(
     }
 
     let has_more = fetch_limit
-        .map(|l| json_rows.len() > l as usize - 1)
+        .map(|l| json_rows.len() >= l as usize - 1)
         .unwrap_or(false);
     if has_more {
         json_rows.truncate(limit.unwrap() as usize);
