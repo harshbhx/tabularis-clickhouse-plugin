@@ -272,3 +272,141 @@ fn reports_a_query_error_and_keeps_running() {
 
     assert_eq!(plugin.query("SELECT 1 AS one")["rows"], json!([[1]]));
 }
+
+/// A table with the keys `a?` and `a??`.
+fn create_question_mark_keys(plugin: &mut Plugin, db: &str) {
+    plugin.recreate_database(db);
+    plugin.query(&format!(
+        "CREATE TABLE {db}.pk (k String, v String) ENGINE = MergeTree ORDER BY k"
+    ));
+    // char(63) is `?`, so the setup doesn't depend on the code under test.
+    plugin.query(&format!(
+        "INSERT INTO {db}.pk VALUES (concat('a', char(63)), 'one'), (concat('a', char(63, 63)), 'two')"
+    ));
+}
+
+/// Rows with `?` spelled `<Q>` by the server.
+fn rows(plugin: &mut Plugin, db: &str) -> Value {
+    plugin.query(&format!(
+        "SELECT replaceAll(k, char(63), '<Q>') AS key, replaceAll(v, char(63), '<Q>') AS val FROM {db}.pk ORDER BY k"
+    ))["rows"]
+        .clone()
+}
+
+#[test]
+#[ignore = "needs a ClickHouse server"]
+fn q21_delete_hits_the_right_row() {
+    let db = "tabularis_live_q21_delete";
+    let mut plugin = Plugin::spawn();
+    create_question_mark_keys(&mut plugin, db);
+    plugin.call_ok(
+        "delete_record",
+        json!({ "params": conn_params(), "schema": db, "table": "pk", "pk_col": "k", "pk_val": "a??" }),
+    );
+    assert_eq!(rows(&mut plugin, db), json!([["a<Q>", "one"]]));
+}
+
+#[test]
+#[ignore = "needs a ClickHouse server"]
+fn q21_update_hits_the_right_row() {
+    let db = "tabularis_live_q21_update";
+    let mut plugin = Plugin::spawn();
+    create_question_mark_keys(&mut plugin, db);
+    let before = rows(&mut plugin, db);
+    plugin.call_ok(
+        "update_record",
+        json!({ "params": conn_params(), "schema": db, "table": "pk", "pk_col": "k", "pk_val": "a??", "col_name": "v", "new_val": "edited" }),
+    );
+    // ALTER TABLE ... UPDATE runs in the background.
+    let mut after = before.clone();
+    for _ in 0..50 {
+        after = rows(&mut plugin, db);
+        if after != before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(after, json!([["a<Q>", "one"], ["a<Q><Q>", "edited"]]));
+}
+
+#[test]
+#[ignore = "needs a ClickHouse server"]
+fn q21_update_stores_question_marks() {
+    let mut failures = Vec::new();
+    for (i, (value, stored)) in [("really?", "really<Q>"), ("what??", "what<Q><Q>")]
+        .into_iter()
+        .enumerate()
+    {
+        let db = format!("tabularis_live_q21_update_value_{i}");
+        let mut plugin = Plugin::spawn();
+        create_question_mark_keys(&mut plugin, &db);
+        let before = rows(&mut plugin, &db);
+        // The key is matched through `v`, which has no question mark.
+        let response = plugin.call(
+            "update_record",
+            json!({ "params": conn_params(), "schema": db, "table": "pk", "pk_col": "v", "pk_val": "one", "col_name": "v", "new_val": value }),
+        );
+        let mut after = before.clone();
+        for _ in 0..50 {
+            after = rows(&mut plugin, &db);
+            if after != before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if after != json!([["a<Q>", stored], ["a<Q><Q>", "two"]]) {
+            failures.push(format!("{value}: {response} -> {after}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+#[ignore = "needs a ClickHouse server"]
+fn q21_insert_stores_question_marks() {
+    let mut failures = Vec::new();
+    for (i, (value, stored)) in [("how are you?", "how are you<Q>"), ("what??", "what<Q><Q>")]
+        .into_iter()
+        .enumerate()
+    {
+        let db = format!("tabularis_live_q21_insert_{i}");
+        let mut plugin = Plugin::spawn();
+        plugin.recreate_database(&db);
+        plugin.query(&format!(
+            "CREATE TABLE {db}.pk (k String, v String) ENGINE = MergeTree ORDER BY k"
+        ));
+        let response = plugin.call(
+            "insert_record",
+            json!({ "params": conn_params(), "schema": db, "table": "pk", "data": { "k": "x", "v": value } }),
+        );
+        let after = rows(&mut plugin, &db);
+        if after != json!([["x", stored]]) {
+            failures.push(format!("{value}: {response} -> {after}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+#[ignore = "needs a ClickHouse server"]
+fn q21_select_keeps_question_marks() {
+    let mut plugin = Plugin::spawn();
+    let mut failures = Vec::new();
+    for (sql, expected) in [
+        ("SELECT 'a?b' AS s", "a?b"),
+        ("SELECT 'a??b' AS s", "a??b"),
+        ("SELECT 'a???b' AS s", "a???b"),
+        ("SELECT '?fields' AS s", "?fields"),
+        ("SELECT 1 ? 'yes' : 'no' AS s", "yes"),
+        ("SELECT 'a??b' AS s FORMAT TSV", "a??b\n"),
+    ] {
+        let response = plugin.call(
+            "execute_query",
+            json!({ "params": conn_params(), "query": sql, "limit": 10, "page": 1 }),
+        );
+        if response["result"]["rows"] != json!([[expected]]) {
+            failures.push(format!("{sql}: {response}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
